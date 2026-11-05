@@ -2,7 +2,7 @@
 // @name         FPGAOL Batch Submit Helper
 // @name:zh-CN   FPGAOL 批量提交助手
 // @namespace    fpgaol-batch-submit-helper
-// @version      1.2.0
+// @version      1.2.1
 // @author       quantai1314
 // @description  Includes 45 reference answers for Problem50 Q3-Q47. Manually start official sequential judging, pause, resume and export results; never auto-submits.
 // @description:zh-CN 内置 Problem50 Q3～Q47 共45题参考答案；手动开始正式串行提交，支持暂停、继续、进度保存和结果导出，不会自动开始提交。
@@ -14,6 +14,8 @@
 // @homepageURL  https://github.com/quantai1314/fpgaol-batch-submit
 // @supportURL   https://github.com/quantai1314/fpgaol-batch-submit/issues
 // @source       https://raw.githubusercontent.com/quantai1314/fpgaol-batch-submit/main/FPGAOL-Batch-Submit.user.js
+// @downloadURL  https://update.greasyfork.org/scripts/603850/FPGAOL%20Batch%20Submit%20Helper.user.js
+// @updateURL    https://update.greasyfork.org/scripts/603850/FPGAOL%20Batch%20Submit%20Helper.meta.js
 // ==/UserScript==
 
 /*
@@ -67,7 +69,7 @@
 
   function installBatch() {
     'use strict';
-    const VERSION = '1.2.0';
+    const VERSION = '1.2.1';
     const ANSWER_VERSION = 'b5bcbfaecd964bd6355d43ded57d4952e734857cceb1cf840fd415306aea91c2';
     const ANSWERS = [
     {

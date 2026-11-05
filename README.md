@@ -7,7 +7,7 @@
 ## 安装与使用
 
 1. 在 Chrome 中安装并启用 Tampermonkey。
-2. [安装用户脚本](https://raw.githubusercontent.com/quantai1314/fpgaol-batch-submit/main/FPGAOL-Batch-Submit.user.js)。
+2. 从 [Greasy Fork 脚本页](https://greasyfork.org/zh-CN/scripts/603850-fpgaol-batch-submit-helper) 安装；也可使用 [GitHub 原始脚本](https://raw.githubusercontent.com/quantai1314/fpgaol-batch-submit/main/FPGAOL-Batch-Submit.user.js)。
 3. 登录并打开 [FPGAOL 题目页](https://fpgaol.420labs.org/problems)。
 4. 等待45题预检完成，核对账户与清单，再点击“开始提交45题”。
 5. 如需中途停止，点击“暂停后续提交”。当前任务结束后，队列会停止。
@@ -42,6 +42,6 @@
 
 `FPGAOL-Batch-Submit.user.js` 是脚本发布源文件。更新代码时同时增加元信息中的 `@version` 和运行时 `VERSION`。
 
-GitHub `main` 分支用于同步 Greasy Fork，GitHub Release 提供对应版本的用户脚本下载。仓库 webhook 指向 Greasy Fork 的同步接口，密钥只放在 GitHub webhook 配置中，不写入代码或文档。
+GitHub `main` 分支用于同步 Greasy Fork，[GitHub Release](https://github.com/quantai1314/fpgaol-batch-submit/releases) 提供对应版本的用户脚本下载。仓库 webhook 指向 Greasy Fork 的同步接口，密钥只放在 GitHub webhook 配置中，不写入代码或文档。
 
 许可证：[MIT](LICENSE)。
