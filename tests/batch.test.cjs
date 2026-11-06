@@ -84,14 +84,24 @@ function createEnvironment(options = {}) {
     localStorage.setItem(storageKey, JSON.stringify(legacy));
   }
   const clock = { now: initialTime, timers: new Map(), nextId: 1 };
-  const calls = [], logs = [], jobs = new Map(), active = new Set(), postCounts = new Map();
+  const calls = [], logs = [], jobs = new Map(), active = new Set(), postCounts = new Map(), events = [];
   const challenges = new Map(answers.map(answer => [answer.id, {
     id: answer.id, name: answer.name, prototype: prototypeFor(answer.source),
     waveform_cases: caseManifest(answer.q).map(item => ({ name: item.name, steps: Array.from({ length: item.steps }, () => ({ inputs: {}, outputs: {}, wait_cycles: 1 })) }))
   }]));
-  if (options.legacy === 'active42') jobs.set('10073', { job_id: '10073', q: 42, challenge_id: 'problem50-p142', polls: 0, resultReads: 0 });
+  if (options.legacy === 'active42') { jobs.set('10073', { job_id: '10073', q: 42, challenge_id: 'problem50-p142', polls: 0, resultReads: 0, createdAt: initialTime }); active.add('10073'); }
   let environment;
   let officialReads = 0;
+  function poolSnapshot() {
+    const current = options.capacityFor ? options.capacityFor(clock.now - initialTime, environment) : {};
+    const total = current.total ?? options.total ?? 1;
+    const otherBusy = current.otherBusy ?? options.otherBusy ?? 0;
+    // Busy counts backend workers, not already-submitted jobs waiting after a pool shrink.
+    const busy = Math.min(total, active.size + otherBusy);
+    const free = total - busy;
+    const available = current.available ?? (options.backendAvailable !== false && (!options.unavailableWhenFull || free > 0));
+    return { available, free, busy, total, required_workers: ['verilator'] };
+  }
   const httpError = (status, message) => Object.assign(new Error(message), { status });
   async function read(url, channel, fetchOptions) {
     const resolved = new URL(String(url), 'https://fpgaol.420labs.org');
@@ -100,7 +110,7 @@ function createEnvironment(options = {}) {
     calls.push({ method: 'GET', path: pathname, channel, options: fetchOptions ? { ...fetchOptions } : null });
     if (pathname === '/api/profile') return { id: 42, nickname: 'mock-user' };
     if (pathname === '/api/challenges') return { items: answers.map(answer => ({ id: answer.id, name: answer.name })) };
-    if (pathname === '/api/workflow-capacity') return { toolchains: { verilator: { available: options.backendAvailable !== false } } };
+    if (pathname === '/api/workflow-capacity') return { toolchains: { verilator: poolSnapshot() } };
     if (pathname === '/api/profile/challenge-status') {
       officialReads++;
       if (options.hangOfficial || (options.hangOfficialAfter && officialReads > options.hangOfficialAfter)) await new Promise(resolve => { environment.resolveOfficial = resolve; });
@@ -118,10 +128,14 @@ function createEnvironment(options = {}) {
         return options.resultFor ? options.resultFor(job, result) : result;
       }
       if (match[2] === 'log') return { log: '' };
+      if (options.queryErrorAt === job.q && job.polls >= (options.queryErrorAfter ?? 1)) throw httpError(503, 'mock job query unavailable');
       job.polls++;
       options.onJobPoll?.(job, environment);
-      const status = options.statusFor ? options.statusFor(job) : 'completed';
-      if (!['queued', 'running', 'planned', 'built'].includes(status)) active.delete(job.job_id);
+      const status = options.statusFor ? options.statusFor(job) : clock.now - job.createdAt < (options.completeAfterMs || 0) ? 'running' : 'completed';
+      if (!['queued', 'running', 'planned', 'built'].includes(status)) {
+        active.delete(job.job_id);
+        if (!job.completedAt) { job.completedAt = clock.now; events.push({ type: 'completed', q: job.q, at: clock.now }); }
+      }
       return { job_id: job.job_id, challenge_id: job.challenge_id, mode: 'judge', status, error: status === 'failed' ? 'mock compilation failure' : '' };
     }
     throw new Error('Unexpected mocked GET ' + pathname);
@@ -137,10 +151,21 @@ function createEnvironment(options = {}) {
       assert.deepEqual(body.files, [{ name: 'user.v', content: answer.source }]);
       assert.deepEqual(JSON.parse(body.prototype_json), challenge.prototype);
       assert.deepEqual(JSON.parse(body.waveform_cases_json), challenge.waveform_cases);
-      assert.equal(active.size, 0, 'only one active mock job at a time');
+      const pool = poolSnapshot();
+      assert.ok(pool.free > 0 && active.size < pool.total, 'no POST beyond the currently free shared capacity');
       postCounts.set(answer.q, (postCounts.get(answer.q) || 0) + 1);
+      if (options.rejectPostAt === answer.q) throw httpError(options.rejectPostStatus || 429, 'mock submission rejected');
       const job_id = String(answer.q * 1000 + postCounts.get(answer.q));
-      jobs.set(job_id, { job_id, q: answer.q, challenge_id: answer.id, polls: 0, resultReads: 0 }); active.add(job_id);
+      const job = { job_id, q: answer.q, challenge_id: answer.id, polls: 0, resultReads: 0, createdAt: clock.now };
+      jobs.set(job_id, job); active.add(job_id);
+      events.push({ type: 'accepted', q: answer.q, at: clock.now, active: active.size, total: pool.total });
+      environment.maxActive = Math.max(environment.maxActive, active.size);
+      options.onPost?.(job, environment);
+      if (options.unknownPostAt === answer.q) throw new TypeError('mock response lost after server accepted job');
+      if (options.deferredPostAt === answer.q) return new Promise(resolve => {
+        environment.resolvePost = () => resolve({ job_id });
+        if (options.deferredPostDelayMs !== undefined) context.setTimeout(environment.resolvePost, options.deferredPostDelayMs);
+      });
       return { job_id };
     }
   };
@@ -169,7 +194,7 @@ function createEnvironment(options = {}) {
   };
   context.window = context; context.self = context; context.top = context;
   vm.createContext(context);
-  environment = { context, document, localStorage, clock, calls, logs, jobs, postCounts, api };
+  environment = { context, document, localStorage, clock, calls, logs, jobs, postCounts, api, events, options, maxActive: active.size };
   environment.evaluate = () => vm.runInContext(source, context, { filename: scriptPath });
   environment.batch = () => context.FPGAOLBatch;
   environment.flush = async () => { for (let i = 0; i < 60; i++) await Promise.resolve(); await new Promise(setImmediate); };
@@ -208,7 +233,7 @@ function currentNotice(env) {
   walk(panel.shadowRoot); return notice;
 }
 function assertFreshRequests(env) {
-  const relevant = env.calls.filter(call => call.method === 'GET' && (/^\/api\/jobs\/\d+(?:\/results)?$/.test(call.path) || call.path === '/api/profile/challenge-status'));
+  const relevant = env.calls.filter(call => call.method === 'GET' && (/^\/api\/jobs\/\d+(?:\/results)?$/.test(call.path) || call.path === '/api/profile/challenge-status' || call.path === '/api/workflow-capacity'));
   assert.ok(relevant.length > 0, 'fresh GET paths were used');
   for (const request of relevant) {
     assert.equal(request.channel, 'fetch', 'uncached state/result reads bypass the shared cached API client');
@@ -395,4 +420,114 @@ test('pause drains the active job and continue skips it without a duplicate POST
   assert.equal(env.jobs.get('3001').polls, 2);
   await env.settle(env.batch().start());
   assert.equal(posts(env).length, 45); assert.equal(env.postCounts.get(3), 1); assert.equal(snapshot(env).phase, 'done');
+});
+
+
+test('three free platform workers run jobs together and fill slots without exceeding total', async () => {
+  const env = createEnvironment({ total: 3, completeAfterMs: 4000, unavailableWhenFull: true });
+  await env.initialize(); await env.settle(env.batch().start());
+  const firstCompleted = env.events.findIndex(event => event.type === 'completed');
+  assert.ok(firstCompleted >= 3);
+  assert.deepEqual(env.events.slice(0, firstCompleted).filter(event => event.type === 'accepted').map(event => event.q), [3, 4, 5]);
+  assert.equal(env.maxActive, 3);
+  assert.ok(env.events.filter(event => event.type === 'accepted').every(event => event.active <= event.total));
+  assert.deepEqual(posts(env).map(call => call.body.challenge_id), answers.map(answer => answer.id), 'POST order remains deterministic');
+  assert.equal(snapshot(env).phase, 'done'); assert.ok(snapshot(env).entries.every(entry => entry.status === 'passed'));
+  assertFreshRequests(env);
+});
+
+test('fully occupied platform capacity waits automatically instead of pausing or posting', async () => {
+  const env = createEnvironment({ total: 3, completeAfterMs: 2000, unavailableWhenFull: true, capacityFor: elapsed => ({ otherBusy: elapsed < 4000 ? 3 : 0 }) });
+  assert.equal(await env.initialize(), true);
+  await env.settle(env.batch().start());
+  assert.ok(env.events.find(event => event.type === 'accepted').at - initialTime >= 4000);
+  assert.equal(env.maxActive, 3); assert.equal(posts(env).length, 45); assert.equal(snapshot(env).phase, 'done');
+});
+
+test('a shrinking worker pool admits no replacement beyond its new limit', async () => {
+  const env = createEnvironment({ total: 3, completeAfterMs: 4000, capacityFor: elapsed => ({ total: elapsed < 2000 ? 3 : 1 }) });
+  await env.initialize(); await env.settle(env.batch().start());
+  assert.equal(env.maxActive, 3);
+  const afterShrink = env.events.filter(event => event.type === 'accepted' && event.at - initialTime >= 2000);
+  assert.ok(afterShrink.length > 0); assert.ok(afterShrink.every(event => event.total === 1 && event.active <= 1));
+  assert.equal(posts(env).length, 45); assert.equal(snapshot(env).phase, 'done');
+});
+
+test('other users occupying a worker reduce the available submission window', async () => {
+  const env = createEnvironment({ total: 3, otherBusy: 1, completeAfterMs: 4000 });
+  await env.initialize(); await env.settle(env.batch().start());
+  assert.equal(env.maxActive, 2);
+  assert.ok(env.events.filter(event => event.type === 'accepted').every(event => event.active + 1 <= 3));
+  assert.equal(posts(env).length, 45); assert.equal(snapshot(env).phase, 'done');
+});
+
+for (const unavailable of [{ total: 0 }, { total: 3, backendAvailable: false }]) {
+  test('empty or unavailable non-busy capacity pauses without submitting: ' + JSON.stringify(unavailable), async () => {
+    const env = createEnvironment(unavailable);
+    assert.equal(await env.initialize(), false);
+    await env.settle(env.batch().start());
+    assert.equal(posts(env).length, 0);
+  });
+}
+
+test('pause stops new submissions while all three accepted jobs finish', async () => {
+  const env = createEnvironment({ total: 3, completeAfterMs: 4000, onPost(job, current) { if (job.q === 5) current.batch().pause(); } });
+  await env.initialize(); await env.settle(env.batch().start());
+  assert.deepEqual(posts(env).map(call => call.body.challenge_id), answers.slice(0, 3).map(answer => answer.id));
+  const paused = snapshot(env);
+  assert.equal(paused.phase, 'paused'); assert.ok(paused.entries.slice(0, 3).every(entry => entry.status === 'passed'));
+  assert.ok(paused.entries.slice(3).every(entry => entry.status === 'pending'));
+  assert.ok(env.clock.now - initialTime >= 4000);
+  env.options.onPost = null; env.options.completeAfterMs = 0;
+  await env.settle(env.batch().start());
+  assert.equal(posts(env).length, 45); assert.equal(env.postCounts.get(3), 1); assert.equal(snapshot(env).phase, 'done');
+});
+
+test('one rejected POST stops new submissions but drains previously accepted jobs', async () => {
+  const env = createEnvironment({ total: 3, completeAfterMs: 4000, rejectPostAt: 5, rejectPostStatus: 429 });
+  await env.initialize(); await env.settle(env.batch().start());
+  assert.deepEqual(posts(env).map(call => call.body.challenge_id), answers.slice(0, 3).map(answer => answer.id));
+  const paused = snapshot(env);
+  assert.equal(paused.phase, 'paused'); assert.ok(paused.entries.slice(0, 2).every(entry => entry.status === 'passed'));
+  assert.equal(paused.entries[2].status, 'pending'); assert.equal(paused.entries[2].jobId, null);
+  assert.ok(paused.entries.slice(3).every(entry => entry.status === 'pending'));
+  assert.equal(env.jobs.size, 2); assert.ok(env.clock.now - initialTime >= 4000);
+});
+
+test('an uncertain POST never repeats and other known jobs still drain', async () => {
+  const env = createEnvironment({ total: 3, completeAfterMs: 4000, unknownPostAt: 5 });
+  await env.initialize(); await env.settle(env.batch().start());
+  const paused = snapshot(env);
+  assert.deepEqual(posts(env).map(call => call.body.challenge_id), answers.slice(0, 3).map(answer => answer.id));
+  assert.equal(paused.phase, 'paused'); assert.ok(paused.entries.slice(0, 2).every(entry => entry.status === 'passed'));
+  assert.equal(paused.entries[2].status, 'uncertain'); assert.equal(paused.entries[2].jobId, null);
+  assert.ok(paused.entries.slice(3).every(entry => entry.status === 'pending'));
+  env.options.unknownPostAt = null;
+  await env.settle(env.batch().start());
+  assert.equal(posts(env).length, 3, 'uncertain submission cannot be retried by continue');
+  assert.equal(env.postCounts.get(5), 1);
+});
+
+test('late POST ID is saved under the queue lock and drained without resuming new submissions', async () => {
+  const env = createEnvironment({ total: 3, completeAfterMs: 40000, deferredPostAt: 5, deferredPostDelayMs: 35000 });
+  await env.initialize(); await env.settle(env.batch().start());
+  const paused = snapshot(env);
+  assert.equal(posts(env).length, 3); assert.equal(env.postCounts.get(5), 1);
+  assert.equal(paused.phase, 'paused'); assert.ok(paused.entries.slice(0, 3).every(entry => entry.status === 'passed'));
+  assert.equal(paused.entries[2].jobId, '5001'); assert.ok(env.jobs.get('5001').resultReads > 0);
+  assert.ok(paused.entries.slice(3).every(entry => entry.status === 'pending'));
+  env.options.deferredPostAt = null; env.options.completeAfterMs = 0;
+  await env.settle(env.batch().start());
+  assert.equal(posts(env).length, 45); assert.equal(env.postCounts.get(5), 1); assert.equal(snapshot(env).phase, 'done');
+});
+
+test('a failing job query stops new submissions while other healthy workers finish', async () => {
+  const env = createEnvironment({ total: 3, completeAfterMs: 4000, queryErrorAt: 3, queryErrorAfter: 1 });
+  await env.initialize(); await env.settle(env.batch().start());
+  const paused = snapshot(env);
+  assert.equal(posts(env).length, 3); assert.equal(paused.phase, 'paused');
+  assert.equal(paused.entries[0].status, 'active'); assert.equal(paused.entries[0].jobId, '3001');
+  assert.ok(paused.entries.slice(1, 3).every(entry => entry.status === 'passed'));
+  assert.ok(paused.entries.slice(3).every(entry => entry.status === 'pending'));
+  assert.ok(env.clock.now - initialTime >= 4000);
 });

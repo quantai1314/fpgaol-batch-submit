@@ -2,10 +2,10 @@
 // @name         FPGAOL Batch Submit Helper
 // @name:zh-CN   FPGAOL 批量提交助手
 // @namespace    fpgaol-batch-submit-helper
-// @version      1.2.2
+// @version      1.3.0
 // @author       quantai1314
-// @description  Includes 45 reference answers for Problem50 Q3-Q47. Manually start official sequential judging, pause, resume and export results; never auto-submits.
-// @description:zh-CN 内置 Problem50 Q3～Q47 共45题参考答案；手动开始正式串行提交，支持暂停、继续、进度保存和结果导出，不会自动开始提交。
+// @description  Includes 45 reference answers for Problem50 Q3-Q47. Manually start capacity-aware concurrent judging, pause, resume and export results; never auto-submits.
+// @description:zh-CN 内置 Problem50 Q3～Q47 共45题参考答案；手动开始按平台容量并发评测，支持暂停、继续、进度保存和结果导出，不会自动开始提交。
 // @match        https://fpgaol.420labs.org/problems*
 // @run-at       document-idle
 // @grant        none
@@ -69,7 +69,7 @@
 
   function installBatch() {
     'use strict';
-    const VERSION = '1.2.2';
+    const VERSION = '1.3.0';
     const ANSWER_VERSION = 'b5bcbfaecd964bd6355d43ded57d4952e734857cceb1cf840fd415306aea91c2';
     const ANSWERS = [
     {
@@ -379,6 +379,8 @@
     let preparing = null;
     let ready = false;
     let pauseRequested = false;
+    let ownsLock = false;
+    let capacitySnapshot = null;
     let notice = '正在进行只读预检，尚未提交任何代码。';
     let readCount = 0;
   
@@ -543,8 +545,14 @@
       return profile;
     }
     async function checkCapacity() {
-      const capacity = await get('/api/workflow-capacity');
-      if (!capacity?.toolchains?.verilator?.available) fail('Verilator 评测后端暂不可用，已暂停。恢复后点击继续或重新预检。');
+      const capacity = await getFresh('/api/workflow-capacity');
+      const pool = capacity?.toolchains?.verilator;
+      if (!pool || typeof pool.available !== 'boolean') fail('平台未返回有效的 Verilator 容量，已停止新增提交。');
+      const { free, busy, total } = pool;
+      if (![free, busy, total].every(n => Number.isSafeInteger(n) && n >= 0) || free + busy !== total) fail('平台容量数据不完整，已停止新增提交。');
+      if (!total || (!pool.available && !(free === 0 && busy === total))) fail('Verilator 评测后端暂不可用，已暂停。恢复后点击继续或重新预检。');
+      capacitySnapshot = { free, busy, total }; render();
+      return capacitySnapshot;
     }
     function sourcePorts(source) {
       const clean = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
@@ -593,9 +601,11 @@
       accountNode.textContent = account ? `账户：${account.nickname || account.id} · Q3～Q47 · Verilator · 正式评测` : '正在核对登录状态…';
       noticeNode.textContent = notice;
       progress.value = done;
-      summary.textContent = `完成 ${done}/45 · 本批通过 ${passed} · 未通过 ${failed} · 官方状态已确认 ${official}${preparing ? ` · 预检 ${readCount}/45` : ''}`;
+      const submitted = entries.filter(e => e.jobId).length;
+      const active = entries.filter(e => e.status === 'active' || e.status === 'submitting').length;
+      summary.textContent = `已提交 ${submitted}/45 · 评测中 ${active} · 完成 ${done}/45 · 本批通过 ${passed} · 未通过 ${failed} · 官方状态已确认 ${official}${capacitySnapshot ? ` · 平台容量 ${capacitySnapshot.total}` : ''}${preparing ? ` · 预检 ${readCount}/45` : ''}`;
       startButton.disabled = Boolean(flight || preparing || !ready || entries.some(e => e.jobId || e.status !== 'pending'));
-      pauseButton.disabled = !flight || pauseRequested;
+      pauseButton.disabled = !flight || pauseRequested || state?.phase === 'done';
       continueButton.disabled = Boolean(flight || preparing || !state || (state.phase === 'done' && done === ANSWERS.length));
       checkButton.disabled = Boolean(flight || preparing);
       exportButton.disabled = !state;
@@ -648,7 +658,7 @@
         applyOfficial(await getFresh('/api/profile/challenge-status'));
         ready = true;
         const resumed = state.entries.some(e => e.status !== 'pending');
-        notice = resumed ? '已读取保存进度。点击“继续未完成项”先查询已有任务，不会重提已完成项。' : '45题预检通过。首次批次会提交全部45题，包括此前已通过的题；点击“开始提交45题”才会提交。';
+        notice = resumed ? '已读取保存进度。点击“继续未完成项”先查询已有任务，不会重提已完成项。' : '45题预检通过。点击“开始提交45题”后按平台容量并行评测，首次批次包含此前已通过的题。';
         if (uncertainEntry()) notice = '发现提交状态待确认的题目，请先在下方核查并绑定任务，脚本不会自动重发。';
         return true;
       }).catch(error => { notice = `预检暂停：${message(error)}`; return false; })
@@ -661,17 +671,18 @@
         if (!lock) fail('另一个页面正在处理此账户的批次，请在原页面继续。');
         otherVersionHasJob();
         state = loadState();
+        ownsLock = true;
         try { return await action(); }
         catch (error) {
           notice = `队列暂停：${message(error)}`; state.phase = 'paused';
           try { save(); } catch (storageError) { notice += `\n${message(storageError)}`; }
           throw error;
-        }
+        } finally { ownsLock = false; }
       });
     }
     function pause() {
       pauseRequested = true;
-      notice = '已请求暂停：不再提交下一题，当前已提交任务将继续查询至结束。'; render();
+      notice = '已请求暂停：不再新增提交，所有已提交任务将继续查询至结束。'; render();
     }
     async function submit(answer, entry) {
       const challenge = await get(`/api/challenges/${answer.id}`);
@@ -691,14 +702,17 @@
       request.then(async reply => {
         if (!reply?.job_id || !/^\d+$/.test(String(reply.job_id))) return;
         if (entry.status !== 'uncertain' || entry.jobId) return;
+        const bindLateReply = async () => {
+          const current = state.entries.find(e => e.q === entry.q);
+          if (current && UNCERTAIN.has(current.status) && !current.jobId) {
+            current.jobId = String(reply.job_id); current.status = 'active'; current.error = '';
+            notice = `Q${entry.q} 的延迟响应返回任务 #${reply.job_id}，已保存；不会重复提交。`; save(); render();
+          }
+        };
         try {
-          await withLock(async () => {
-            const current = state.entries.find(e => e.q === entry.q);
-            if (UNCERTAIN.has(current.status) && !current.jobId) {
-              current.jobId = String(reply.job_id); current.status = 'active'; current.error = '';
-              notice = `Q${entry.q} 的延迟响应返回任务 #${reply.job_id}，已保存；点击继续查询。`; save(); render();
-            }
-          });
+          // The running scheduler already owns the account lock and can drain this job.
+          if (ownsLock) await bindLateReply();
+          else await withLock(bindLateReply);
         } catch (_) { notice = `Q${entry.q} 的延迟响应返回任务 #${reply.job_id}，请核查并手动绑定此 ID。`; render(); }
       }, () => {}).finally(() => pendingPosts.delete(entry.q));
       try {
@@ -772,7 +786,7 @@
           }
         } else fail(`Q${entry.q} 返回未知任务状态 ${job.status}，已暂停。`);
         entry.finishedAt = now();
-        notice = `Q${entry.q} ${entry.status === 'passed' ? '已通过' : '未通过'}，队列将自动处理后续题目。`;
+        notice = pauseRequested ? '已停止新增提交，正在收尾已提交任务。' : `Q${entry.q} ${entry.status === 'passed' ? '已通过' : '未通过'}，继续并行评测。`;
         save(); render(); return;
       }
     }
@@ -796,25 +810,66 @@
       return outcome + (unconfirmed ? ` 平台列表暂未反映其中 ${unconfirmed} 题，判题结果已记录，无需等待该列表。` : '通过题目的官方状态已核对。');
     }
     async function runQueue() {
-      state.phase = 'running'; notice = '队列已启动，每次仅提交一题并等待判题。'; save(); render();
-      for (const answer of ANSWERS) {
-        const entry = state.entries.find(e => e.q === answer.q);
-        if (DONE.has(entry.status)) continue;
-        if (UNCERTAIN.has(entry.status)) fail(`Q${entry.q} 的提交状态待确认，请先处理下方恢复选项。`);
-        if (entry.jobId) { entry.status = 'active'; await waitForJob(entry); }
-        else {
-          if (pauseRequested) break;
-          await checkAccount(); await checkCapacity();
-          // Pause can be requested during either of the read-only network checks.
-          if (pauseRequested) break;
-          if (!await submit(answer, entry)) break;
-          await waitForJob(entry);
+      state.phase = 'running'; notice = '队列已启动，将按平台空闲容量提交并并行评测。'; save(); render();
+      const running = new Map();
+      const monitored = new Set();
+      let firstError = '';
+      let capacityWaitStartedAt = null;
+      const stopNewSubmissions = error => {
+        if (!firstError) firstError = message(error);
+        pauseRequested = true;
+        notice = `已停止新增提交：${firstError} 正在收尾已提交任务。`; render();
+      };
+      const monitorKnownJobs = () => {
+        for (const entry of state.entries) {
+          if (!entry.jobId || DONE.has(entry.status) || monitored.has(entry.q)) continue;
+          monitored.add(entry.q); entry.status = 'active';
+          const task = waitForJob(entry).catch(error => {
+            entry.error = message(error); stopNewSubmissions(error);
+            try { save(); } catch (storageError) { stopNewSubmissions(storageError); }
+          }).finally(() => running.delete(entry.q));
+          running.set(entry.q, task);
         }
-        if (pauseRequested) break;
+      };
+      const nextPending = () => state.entries.find(e => e.status === 'pending' && !e.jobId);
+      // Resume every known task before considering any new submission.
+      monitorKnownJobs();
+      const uncertain = uncertainEntry();
+      if (uncertain) stopNewSubmissions(`Q${uncertain.q} 的提交状态待确认，请先处理下方恢复选项。`);
+      while (true) {
+        monitorKnownJobs();
+        if (!pauseRequested && nextPending()) {
+          try {
+            await checkAccount();
+            const pool = await checkCapacity();
+            // A refreshed free count is a per-round budget. Local in-flight tasks
+            // also reserve slots, including jobs not yet reflected by the server.
+            const budget = Math.min(pool.free, Math.max(0, pool.total - running.size));
+            if (budget > 0) capacityWaitStartedAt = null;
+            else if (!running.size) {
+              if (capacityWaitStartedAt === null) capacityWaitStartedAt = Date.now();
+              if (Date.now() - capacityWaitStartedAt >= JOB_TIMEOUT_MS) fail('已等待平台空闲容量10分钟，进度已保存，稍后可继续。');
+              notice = '平台工作位暂时已满，正在自动等待空闲容量。'; render();
+            }
+            for (let slot = 0; slot < budget && !pauseRequested; slot++) {
+              const entry = nextPending();
+              if (!entry || running.size >= pool.total) break;
+              const answer = ANSWERS.find(a => a.q === entry.q);
+              // Only the POST requests are serialized; judge tasks run together.
+              if (!await submit(answer, entry)) break;
+              monitorKnownJobs();
+            }
+          } catch (error) { stopNewSubmissions(error); }
+        }
+        // A late POST response may have supplied an ID while another job ran.
+        monitorKnownJobs();
+        if (!running.size && (pauseRequested || !nextPending())) break;
+        // Wake promptly when a slot finishes, otherwise refresh shared capacity.
+        await Promise.race([sleep(POLL_MS), ...running.values()]);
       }
       const allDone = state.entries.every(e => DONE.has(e.status));
       state.phase = allDone ? 'done' : 'paused';
-      notice = allDone ? completionNotice() : '已暂停，进度已保存；点击“继续未完成项”恢复。';
+      notice = allDone ? completionNotice() : firstError ? `队列暂停：${firstError}` : '已暂停，进度已保存；点击“继续未完成项”恢复。';
       save(); render();
       await verifyOfficial();
       notice = allDone ? completionNotice() : notice;
