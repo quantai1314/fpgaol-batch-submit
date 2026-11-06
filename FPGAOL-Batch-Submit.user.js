@@ -2,7 +2,7 @@
 // @name         FPGAOL Batch Submit Helper
 // @name:zh-CN   FPGAOL 批量提交助手
 // @namespace    fpgaol-batch-submit-helper
-// @version      1.2.1
+// @version      1.2.2
 // @author       quantai1314
 // @description  Includes 45 reference answers for Problem50 Q3-Q47. Manually start official sequential judging, pause, resume and export results; never auto-submits.
 // @description:zh-CN 内置 Problem50 Q3～Q47 共45题参考答案；手动开始正式串行提交，支持暂停、继续、进度保存和结果导出，不会自动开始提交。
@@ -69,7 +69,7 @@
 
   function installBatch() {
     'use strict';
-    const VERSION = '1.2.1';
+    const VERSION = '1.2.2';
     const ANSWER_VERSION = 'b5bcbfaecd964bd6355d43ded57d4952e734857cceb1cf840fd415306aea91c2';
     const ANSWERS = [
     {
@@ -346,6 +346,8 @@
     const ORIGIN = 'https://fpgaol.420labs.org';
     const PREFIX = 'fpgaol-batch-v1:';
     const POLL_MS = 2000;
+    const RESULT_POLL_MS = 1000;
+    const RESULT_TIMEOUT_MS = 30000;
     const JOB_TIMEOUT_MS = 10 * 60 * 1000;
     const REQUEST_TIMEOUT_MS = 30000;
     const DONE = new Set(['passed', 'failed']);
@@ -513,6 +515,27 @@
       } finally { clearTimeout(timer); }
     }
     const get = path => timed(Promise.resolve().then(() => api.get(path)));
+    // Judge snapshots change after completion; bypass any cached earlier response.
+    async function getFresh(path) {
+      const controller = new AbortController();
+      try {
+        return await timed((async () => {
+          const response = await fetch(path, {
+            credentials: 'same-origin', cache: 'no-store',
+            headers: { Accept: 'application/json' }, signal: controller.signal
+          });
+          const text = await response.text();
+          let payload = null;
+          try { payload = text ? JSON.parse(text) : null; } catch (_) {}
+          if (!response.ok) {
+            const error = new Error(payload?.error || payload?.message || `请求失败（HTTP ${response.status}）`);
+            error.status = response.status; throw error;
+          }
+          if (!payload) fail('服务器尚未返回有效的 JSON 数据。');
+          return payload;
+        })());
+      } finally { controller.abort(); }
+    }
     async function checkAccount() {
       const profile = await get('/api/profile');
       if (profile?.id === undefined || profile?.id === null || profile.is_banned) fail('请先登录可用的 FPGAOL 账户。');
@@ -581,8 +604,8 @@
         const labels = { pending: ready ? '待提交' : '待预检', submitting: '正在提交', uncertain: '提交状态待确认', active: '判题中', passed: '通过', failed: '未通过' };
         let label = entry ? labels[entry.status] : '待预检';
         if (entry?.status === 'pending' && entry.officialStatus === 'official_passed') label += '（此前已通过）';
-        if (entry?.status === 'passed' && entry.officialStatus !== 'official_passed') label += '（官方状态未确认）';
-        if (entry?.status === 'active' && entry.jobStatus) label += ` · ${entry.jobStatus}`;
+        if (entry?.status === 'passed' && entry.officialStatus !== 'official_passed' && state.phase === 'done') label += '（官方列表暂未更新）';
+        if (entry?.status === 'active' && entry.jobStatus) label = entry.jobStatus === 'completed' ? '读取判题结果' : `${label} · ${entry.jobStatus}`;
         row.status.textContent = label; row.status.className = `status ${entry?.status || ''}`;
         row.detail.textContent = entry?.error || '';
         row.status.appendChild(row.detail);
@@ -601,6 +624,12 @@
         notice = '正在读取官方接口与测试用例，不会提交代码。'; render();
         account = await checkAccount(); key = `${PREFIX}${account.id}:${ANSWER_VERSION}`;
         otherVersionHasJob(); state = loadState();
+        if (state.entries.every(e => DONE.has(e.status))) {
+          state.phase = 'done'; ready = true; notice = completionNotice(); state.notice = notice; render();
+          await verifyOfficial(false);
+          notice = completionNotice(); state.notice = notice;
+          return true;
+        }
         if (!navigator.locks?.request) fail('此浏览器不支持队列锁，请在当前版本 Chrome 中运行。');
         // Test storage without creating a batch or storing any session credentials.
         const probe = `${key}:storage-probe`;
@@ -616,7 +645,7 @@
           const entry = state.entries.find(e => e.q === answer.q); entry.name = challenge.name || answer.name;
           readCount++; render();
         }
-        applyOfficial(await get('/api/profile/challenge-status'));
+        applyOfficial(await getFresh('/api/profile/challenge-status'));
         ready = true;
         const resumed = state.entries.some(e => e.status !== 'pending');
         notice = resumed ? '已读取保存进度。点击“继续未完成项”先查询已有任务，不会重提已完成项。' : '45题预检通过。首次批次会提交全部45题，包括此前已通过的题；点击“开始提交45题”才会提交。';
@@ -691,45 +720,80 @@
       }
     }
     function judge(entry, result) {
-      if (result?.format_version !== 2 || !Array.isArray(result.cases)) fail(`Q${entry.q} 的结果格式异常，已暂停；不会标记通过。`);
       const expected = entry.expectedCases;
       if (!Array.isArray(expected) || !expected.length) fail(`Q${entry.q} 缺少保存的用例清单，无法确认结果。`);
+      if (result?.format_version !== 2 || !Array.isArray(result.cases)) return false;
       const cases = result.cases;
-      const exact = cases.length === expected.length && expected.every((e, i) => cases[i].name === e.name && cases[i].step_count === e.steps);
-      if (!exact) fail(`Q${entry.q} 的结果用例与提交清单不一致，已暂停。`);
+      if (cases.length !== expected.length) return false;
+      // Match the full multiset: server ordering and numeric JSON types may differ.
+      const remaining = new Map();
+      for (const item of expected) {
+        const steps = Number(item.steps);
+        if (typeof item.name !== 'string' || !Number.isSafeInteger(steps) || steps <= 0) fail(`Q${entry.q} 保存的用例清单无效。`);
+        const identity = JSON.stringify([item.name, steps]);
+        remaining.set(identity, (remaining.get(identity) || 0) + 1);
+      }
+      for (const item of cases) {
+        const steps = Number(item?.step_count);
+        if (typeof item?.name !== 'string' || !Number.isSafeInteger(steps) || steps <= 0) return false;
+        const identity = JSON.stringify([item.name, steps]);
+        const count = remaining.get(identity) || 0;
+        if (!count) return false;
+        remaining.set(identity, count - 1);
+      }
       const verdict = String(result.verdict || '').toLowerCase();
       const goodVerdict = verdict === 'pass' || verdict === 'passed';
       const badVerdict = verdict === 'fail' || verdict === 'failed';
       const goodCases = cases.every(c => c.passed === true && (!c.failed_steps || (Array.isArray(c.failed_steps) && c.failed_steps.length === 0)));
       const badCases = cases.some(c => c.passed === false || (Array.isArray(c.failed_steps) && c.failed_steps.length > 0));
-      if (!goodVerdict && !badVerdict) fail(`Q${entry.q} 未返回明确的 PASS/FAIL，已暂停。`);
-      if ((goodVerdict && !goodCases) || (badVerdict && !badCases)) fail(`Q${entry.q} 的总判定和用例结果不一致，已暂停。`);
+      if ((!goodVerdict && !badVerdict) || (goodVerdict && !goodCases) || (badVerdict && !badCases)) return false;
       entry.verdict = result.verdict;
-      entry.caseSummary = cases.map(c => ({ name: c.name, passed: c.passed, stepCount: c.step_count, failedSteps: c.failed_steps || [] }));
+      entry.caseSummary = cases.map(c => ({ name: c.name, passed: c.passed, stepCount: Number(c.step_count), failedSteps: c.failed_steps || [] }));
       entry.status = goodVerdict && goodCases && !result.error ? 'passed' : 'failed';
       entry.error = entry.status === 'passed' ? '' : String(result.error || '用例未全部通过，点击任务链接查看详情。');
+      return true;
     }
     async function waitForJob(entry) {
       const deadline = Date.now() + JOB_TIMEOUT_MS;
+      let resultsStartedAt = null;
       while (true) {
         if (Date.now() >= deadline) fail(`Q${entry.q} 已等待10分钟，队列暂停；任务 ID 已保存，继续时先查询该任务。`);
-        const job = await get(`/api/jobs/${entry.jobId}`); checkJob(entry, job);
+        const job = await getFresh(`/api/jobs/${entry.jobId}`); checkJob(entry, job);
         entry.jobStatus = job.status; render();
         if (ACTIVE.has(job.status)) { await sleep(POLL_MS); continue; }
         if (job.status === 'failed' || job.status === 'cancelled') {
           entry.status = 'failed'; entry.error = String(job.error || '任务失败或取消，点击任务链接查看构建日志。');
         } else if (job.status === 'completed') {
-          judge(entry, await get(`/api/jobs/${entry.jobId}/results`));
+          if (resultsStartedAt === null) resultsStartedAt = Date.now();
+          if (!judge(entry, await getFresh(`/api/jobs/${entry.jobId}/results`))) {
+            if (Date.now() - resultsStartedAt >= RESULT_TIMEOUT_MS) fail(`Q${entry.q} 判题已结束，但30秒内仍未读到完整一致的结果。任务 #${entry.jobId} 已保存，不会重新提交。`);
+            notice = `Q${entry.q} 判题已结束，正在读取完整结果；将自动重试，无需点击继续。`; render();
+            await sleep(RESULT_POLL_MS); continue;
+          }
         } else fail(`Q${entry.q} 返回未知任务状态 ${job.status}，已暂停。`);
-        entry.finishedAt = now(); save(); render(); return;
+        entry.finishedAt = now();
+        notice = `Q${entry.q} ${entry.status === 'passed' ? '已通过' : '未通过'}，队列将自动处理后续题目。`;
+        save(); render(); return;
       }
     }
-    async function verifyOfficial() {
-      for (let attempt = 0; attempt < 3; attempt++) {
-        applyOfficial(await get('/api/profile/challenge-status')); save(); render();
-        if (!state.entries.some(e => e.status === 'passed' && e.officialStatus !== 'official_passed')) return;
-        if (attempt < 2) await sleep(POLL_MS);
+    async function verifyOfficial(persist = true) {
+      try {
+        await checkAccount();
+        applyOfficial(await getFresh('/api/profile/challenge-status'));
+        state.officialRefreshError = '';
+      } catch (error) {
+        state.officialRefreshError = message(error);
+        return false;
       }
+      if (persist) save();
+      render(); return true;
+    }
+    function completionNotice() {
+      const passed = state.entries.filter(e => e.status === 'passed').length;
+      const unconfirmed = state.entries.filter(e => e.status === 'passed' && e.officialStatus !== 'official_passed').length;
+      const outcome = passed === ANSWERS.length ? '45题已全部通过，本批次已完成。' : `本批次已结束：通过 ${passed}/45，未通过 ${45 - passed}。`;
+      if (state.officialRefreshError) return `${outcome} 判题结果已保存，官方列表暂未刷新。`;
+      return outcome + (unconfirmed ? ` 平台列表暂未反映其中 ${unconfirmed} 题，判题结果已记录，无需等待该列表。` : '通过题目的官方状态已核对。');
     }
     async function runQueue() {
       state.phase = 'running'; notice = '队列已启动，每次仅提交一题并等待判题。'; save(); render();
@@ -748,12 +812,12 @@
         }
         if (pauseRequested) break;
       }
-      await checkAccount(); await verifyOfficial();
       const allDone = state.entries.every(e => DONE.has(e.status));
       state.phase = allDone ? 'done' : 'paused';
-      const passed = state.entries.filter(e => e.status === 'passed').length;
-      const unconfirmed = state.entries.filter(e => e.status === 'passed' && e.officialStatus !== 'official_passed').length;
-      notice = allDone ? `本批次已结束：通过 ${passed}/45，未通过 ${45 - passed}。${unconfirmed ? `其中 ${unconfirmed} 题官方状态仍未确认，请查看任务及题目列表。` : '通过题目的官方状态已核对。'}` : '已暂停，进度已保存；点击“继续未完成项”恢复。';
+      notice = allDone ? completionNotice() : '已暂停，进度已保存；点击“继续未完成项”恢复。';
+      save(); render();
+      await verifyOfficial();
+      notice = allDone ? completionNotice() : notice;
       save(); render();
     }
     function start() {
