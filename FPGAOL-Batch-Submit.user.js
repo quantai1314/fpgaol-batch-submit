@@ -2,10 +2,10 @@
 // @name         FPGAOL Batch Submit Helper
 // @name:zh-CN   FPGAOL 批量提交助手
 // @namespace    fpgaol-batch-submit-helper
-// @version      1.3.0
+// @version      1.4.0
 // @author       quantai1314
-// @description  Includes 45 reference answers for Problem50 Q3-Q47. Manually start capacity-aware concurrent judging, pause, resume and export results; never auto-submits.
-// @description:zh-CN 内置 Problem50 Q3～Q47 共45题参考答案；手动开始按平台容量并发评测，支持暂停、继续、进度保存和结果导出，不会自动开始提交。
+// @description  Includes 54 reference answers for Problem50 Q3-Q47 and nine uncategorized problems. Manually start capacity-aware concurrent judging, pause, resume and export results; never auto-submits.
+// @description:zh-CN 内置 Problem50 45题及未分类9题，共54题参考答案；手动开始按平台容量并发评测，支持暂停、继续、进度保存和结果导出，不会自动开始提交。
 // @match        https://fpgaol.420labs.org/problems*
 // @run-at       document-idle
 // @grant        none
@@ -69,8 +69,11 @@
 
   function installBatch() {
     'use strict';
-    const VERSION = '1.3.0';
-    const ANSWER_VERSION = 'b5bcbfaecd964bd6355d43ded57d4952e734857cceb1cf840fd415306aea91c2';
+    const VERSION = '1.4.0';
+    const ANSWER_VERSION = 'e879ba26bfe73f657a03e4f23f33b19ddfa874cf12ebcab0eb4834f8ea601b82';
+    // Keep one account key across this append-only expansion so old clients fail safely.
+    const STORAGE_VERSION = 'b5bcbfaecd964bd6355d43ded57d4952e734857cceb1cf840fd415306aea91c2';
+    const LEGACY_COUNT = 45;
     const ANSWERS = [
     {
       "q": 3,
@@ -341,8 +344,63 @@
       "id": "problem50-p147",
       "name": "输入双边沿检测",
       "source": "module top (\n    input  clk,   \n    input  in,    \n    output  out    \n);\n\nreg in_prev, a; \n\ninitial begin\n    in_prev = 1'b0; \nend\n\nalways @(posedge clk) begin\n    if (in == 1'b1 && in_prev == 1'b0) begin\n        a <= 1'b1; \n    end else if (in == 1'b0 && in_prev == 1'b1) begin\n        a <= 1'b1; \n    end else begin\n        a <= 1'b0;\n    end\n    in_prev <= in; \nend\nassign out = a; \nendmodule\n"
+    },
+    {
+      "q": 48,
+      "id": "problem50-p148",
+      "name": "异步复位模十六计数器",
+      "source": "module top(input wire clk, input wire reset, output reg [3:0] q);\n    always @(posedge clk or posedge reset) begin\n        if (reset) q <= 4'd0;\n        else q <= q + 4'd1;\n    end\nendmodule"
+    },
+    {
+      "q": 49,
+      "id": "problem50-p149",
+      "name": "一至十循环计数器",
+      "source": "module top(input wire clk, input wire reset, output reg [3:0] q);\n    always @(posedge clk) begin\n        if (reset || q == 4'd10) q <= 4'd1;\n        else q <= q + 4'd1;\n    end\nendmodule"
+    },
+    {
+      "q": 50,
+      "id": "problem50-p150",
+      "name": "带使能的递减计数器",
+      "source": "module top #(parameter [3:0] INIT_VAL = 4'd15, MIN_VAL = 4'd5)(\n    input wire clk, input wire reset, input wire en, output reg [3:0] q\n);\n    always @(posedge clk) begin\n        if (reset) q <= MIN_VAL;\n        else if (en) q <= (q == MIN_VAL) ? INIT_VAL : q - 4'd1;\n    end\nendmodule"
+    },
+    {
+      "q": 51,
+      "id": "problem50-p151",
+      "name": "四赫兹 BCD 秒表",
+      "source": "module top(input wire clk, input wire reset, output wire [7:0] ss);\n    reg [3:0] tens, ones;\n    reg [1:0] count;\n    assign ss = {tens, ones};\n    always @(posedge clk) begin\n        if (reset) begin\n            count <= 0;\n            tens <= 0;\n            ones <= 0;\n        end else begin\n            count <= count + 2'd1;\n            if (count == 2'd3) begin\n                if (ones == 4'd9) begin\n                    ones <= 0;\n                    tens <= tens == 4'd5 ? 4'd0 : tens + 4'd1;\n                end else ones <= ones + 4'd1;\n            end\n        end\n    end\nendmodule"
+    },
+    {
+      "q": 52,
+      "id": "problem50-p152",
+      "name": "可加载的四位右移寄存器",
+      "source": "module top(input wire clk, input wire areset, input wire load,\n           input wire ena, input wire [3:0] data, output reg [3:0] q);\n    always @(posedge clk or posedge areset) begin\n        if (areset) q <= 4'd0;\n        else if (load) q <= data;\n        else if (ena) q <= {1'b0, q[3:1]};\n    end\nendmodule"
+    },
+    {
+      "q": 53,
+      "id": "problem50-p153",
+      "name": "移位写入与随机读取存储器",
+      "source": "module top(input wire clk, input wire enable, input wire S,\n           input wire A, input wire B, input wire C, output wire Z);\n    reg [7:0] Q;\n    always @(posedge clk) begin\n        if (enable) Q <= {Q[6:0], S};\n    end\n    assign Z = Q[{A, B, C}];\nendmodule"
+    },
+    {
+      "q": 54,
+      "id": "problem50-p154",
+      "name": "八字四位只读存储器",
+      "source": "module top(input wire [2:0] addr, output wire [3:0] q);\n    reg [3:0] mem [7:0];\n    integer i;\n    initial begin\n        for (i = 0; i < 8; i = i + 1)\n            mem[i] = i[3:0];\n    end\n    assign q = mem[addr];\nendmodule"
+    },
+    {
+      "q": 55,
+      "id": "problem50-p155",
+      "name": "八字十六位简单双端口 RAM",
+      "source": "module ram_one_port(\n    input wire clk, input wire wr_en, input wire [2:0] wr_addr,\n    input wire [15:0] wr_data, input wire [2:0] rd_addr,\n    output wire [15:0] rd_data\n);\n    reg [15:0] mem [7:0];\n    initial begin\n        mem[0] = 16'h0123;\n        mem[1] = 16'h4567;\n        mem[2] = 16'h7654;\n        mem[3] = 16'h3210;\n        mem[4] = 16'h1111;\n        mem[5] = 16'h2222;\n        mem[6] = 16'h3333;\n        mem[7] = 16'h4444;\n    end\n    always @(posedge clk) begin\n        if (wr_en) mem[wr_addr] <= wr_data;\n    end\n    assign rd_data = mem[rd_addr];\nendmodule",
+      "moduleName": "ram_one_port"
+    },
+    {
+      "q": 56,
+      "id": "problem50-p156",
+      "name": "两状态摩尔型状态机",
+      "source": "module top(input wire clk, input wire areset, input wire in, output wire out);\n    parameter A = 1'b0, B = 1'b1;\n    reg state, next_state;\n\n    always @(*) begin\n        case (state)\n            A: next_state = in ? A : B;\n            B: next_state = in ? B : A;\n            default: next_state = B;\n        endcase\n    end\n\n    always @(posedge clk or posedge areset) begin\n        if (areset) state <= B;\n        else state <= next_state;\n    end\n\n    assign out = (state == B);\nendmodule"
     }
-  ];
+    ];
     const ORIGIN = 'https://fpgaol.420labs.org';
     const PREFIX = 'fpgaol-batch-v1:';
     const POLL_MS = 2000;
@@ -397,7 +455,7 @@
     };
     const host = node('section');
     host.id = 'fpgaol-batch-panel';
-    host.setAttribute('aria-label', 'Problem50 批量提交');
+    host.setAttribute('aria-label', 'FPGAOL 批量提交');
     // The small isolated panel leaves the site's own layout and styles alone.
     const view = host.attachShadow({ mode: 'open' });
     const style = node('style', `
@@ -413,7 +471,7 @@
       [hidden]{display:none!important}@media(max-width:560px){:host{right:8px;bottom:8px;width:calc(100vw - 16px)}.panel{padding:12px}.scroll{max-height:30vh}th,td{padding:6px 4px}.status{min-width:110px}}
     `, view);
     const panel = node('div', '', view); panel.className = 'panel';
-    node('h2', 'Problem50 · 45题批量提交', panel);
+    node('h2', `Problem50 + 未分类 · ${ANSWERS.length}题批量提交`, panel);
     const accountNode = node('p', '正在核对登录状态…', panel); accountNode.className = 'muted';
     const noticeNode = node('p', notice, panel); noticeNode.className = 'notice';
     noticeNode.setAttribute('role', 'status'); noticeNode.setAttribute('aria-live', 'polite');
@@ -429,7 +487,7 @@
       });
       return element;
     };
-    const startButton = button('开始提交45题', () => start(), true);
+    const startButton = button(`开始提交${ANSWERS.length}题`, () => start(), true);
     const pauseButton = button('暂停后续提交', () => pause());
     const continueButton = button('继续未完成项', () => start());
     const checkButton = button('重新预检', () => preflight());
@@ -478,8 +536,10 @@
       const raw = localStorage.getItem(key);
       if (!raw) return freshState();
       const saved = JSON.parse(raw);
-      if (saved.schema !== 1 || saved.answerVersion !== ANSWER_VERSION || String(saved.accountId) !== String(account.id)
-        || !Array.isArray(saved.entries) || saved.entries.length !== ANSWERS.length
+      const legacy = saved.answerVersion === STORAGE_VERSION && Array.isArray(saved.entries) && saved.entries.length === LEGACY_COUNT;
+      const expectedCount = legacy ? LEGACY_COUNT : ANSWERS.length;
+      if (saved.schema !== 1 || (!legacy && saved.answerVersion !== ANSWER_VERSION) || String(saved.accountId) !== String(account.id)
+        || !Array.isArray(saved.entries) || saved.entries.length !== expectedCount
         || saved.entries.some((e, i) => e.id !== ANSWERS[i].id || e.q !== ANSWERS[i].q
           || !['pending', 'submitting', 'uncertain', 'active', 'passed', 'failed'].includes(e.status)
           || (e.status === 'active' && !e.jobId))) {
@@ -488,6 +548,13 @@
       for (const entry of saved.entries) {
         if (entry.jobId && !/^\d+$/.test(String(entry.jobId))) fail('保存的任务 ID 无效，已停止。');
         if (entry.status === 'submitting') { entry.status = 'uncertain'; entry.error = '页面中断时尚未取得任务 ID，请核查提交记录。'; }
+      }
+      if (legacy) {
+        // Extend only the validated legacy manifest. Preflight keeps storage intact;
+        // start reloads under the account lock before saving the expanded record.
+        saved.entries.push(...ANSWERS.slice(LEGACY_COUNT).map(a => ({ q: a.q, id: a.id, name: a.name, status: 'pending', jobId: null })));
+        saved.answerVersion = ANSWER_VERSION; saved.version = VERSION;
+        if (saved.phase === 'done') saved.phase = 'ready';
       }
       return saved;
     }
@@ -554,10 +621,11 @@
       capacitySnapshot = { free, busy, total }; render();
       return capacitySnapshot;
     }
-    function sourcePorts(source) {
+    function sourcePorts(source, moduleName = 'top') {
       const clean = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
-      const match = clean.match(/\bmodule\s+top\s*\(([\s\S]*?)\)\s*;/);
-      if (!match) fail('内置答案缺少 top 接口。');
+      if (!/^[A-Za-z_]\w*$/.test(moduleName)) fail('顶层模块名称无效。');
+      const match = clean.match(new RegExp(String.raw`\bmodule\s+${moduleName}\s*(?:#\s*\([^)]*\)\s*)?\(([\s\S]*?)\)\s*;`));
+      if (!match) fail(`内置答案缺少 ${moduleName} 接口。`);
       const ports = [];
       let direction = '', width = 1;
       for (let part of match[1].split(',')) {
@@ -573,12 +641,13 @@
       return ports;
     }
     function validateChallenge(answer, challenge) {
-      if (challenge?.id !== answer.id || challenge.prototype?.module_name !== 'top') fail(`Q${answer.q} 的官方题目或顶层接口已变化。`);
+      const moduleName = answer.moduleName || 'top';
+      if (challenge?.id !== answer.id || challenge.prototype?.module_name !== moduleName) fail(`Q${answer.q} 的官方题目或顶层接口已变化。`);
       const p = challenge.prototype;
       if (!Array.isArray(p.inputs) || !Array.isArray(p.outputs)) fail(`Q${answer.q} 的官方端口格式异常。`);
       const expected = [...p.inputs.map(x => ({ ...x, direction: 'input' })), ...p.outputs.map(x => ({ ...x, direction: 'output' }))];
       if (p.include_clock && !expected.some(x => x.name === 'clk')) expected.push({ name: 'clk', direction: 'input', width: 1 });
-      const actual = sourcePorts(answer.source);
+      const actual = sourcePorts(answer.source, moduleName);
       if (actual.length !== expected.length || expected.some(e => !actual.some(a => a.name === e.name && a.direction === e.direction && a.width === Number(e.width)))) {
         fail(`Q${answer.q} 的官方端口与内置答案不匹配，已停止预检。`);
       }
@@ -598,12 +667,12 @@
       const passed = entries.filter(e => e.status === 'passed').length;
       const failed = entries.filter(e => e.status === 'failed').length;
       const official = entries.filter(e => e.status === 'passed' && e.officialStatus === 'official_passed').length;
-      accountNode.textContent = account ? `账户：${account.nickname || account.id} · Q3～Q47 · Verilator · 正式评测` : '正在核对登录状态…';
+      accountNode.textContent = account ? `账户：${account.nickname || account.id} · Q3～Q56 · Verilator · 正式评测` : '正在核对登录状态…';
       noticeNode.textContent = notice;
       progress.value = done;
       const submitted = entries.filter(e => e.jobId).length;
       const active = entries.filter(e => e.status === 'active' || e.status === 'submitting').length;
-      summary.textContent = `已提交 ${submitted}/45 · 评测中 ${active} · 完成 ${done}/45 · 本批通过 ${passed} · 未通过 ${failed} · 官方状态已确认 ${official}${capacitySnapshot ? ` · 平台容量 ${capacitySnapshot.total}` : ''}${preparing ? ` · 预检 ${readCount}/45` : ''}`;
+      summary.textContent = `已提交 ${submitted}/${ANSWERS.length} · 评测中 ${active} · 完成 ${done}/${ANSWERS.length} · 本批通过 ${passed} · 未通过 ${failed} · 官方状态已确认 ${official}${capacitySnapshot ? ` · 平台容量 ${capacitySnapshot.total}` : ''}${preparing ? ` · 预检 ${readCount}/${ANSWERS.length}` : ''}`;
       startButton.disabled = Boolean(flight || preparing || !ready || entries.some(e => e.jobId || e.status !== 'pending'));
       pauseButton.disabled = !flight || pauseRequested || state?.phase === 'done';
       continueButton.disabled = Boolean(flight || preparing || !state || (state.phase === 'done' && done === ANSWERS.length));
@@ -632,7 +701,7 @@
       ready = false; readCount = 0;
       preparing = Promise.resolve().then(async () => {
         notice = '正在读取官方接口与测试用例，不会提交代码。'; render();
-        account = await checkAccount(); key = `${PREFIX}${account.id}:${ANSWER_VERSION}`;
+        account = await checkAccount(); key = `${PREFIX}${account.id}:${STORAGE_VERSION}`;
         otherVersionHasJob(); state = loadState();
         if (state.entries.every(e => DONE.has(e.status))) {
           state.phase = 'done'; ready = true; notice = completionNotice(); state.notice = notice; render();
@@ -658,7 +727,7 @@
         applyOfficial(await getFresh('/api/profile/challenge-status'));
         ready = true;
         const resumed = state.entries.some(e => e.status !== 'pending');
-        notice = resumed ? '已读取保存进度。点击“继续未完成项”先查询已有任务，不会重提已完成项。' : '45题预检通过。点击“开始提交45题”后按平台容量并行评测，首次批次包含此前已通过的题。';
+        notice = resumed ? '已读取保存进度。点击“继续未完成项”先查询已有任务，不会重提已完成项。' : `${ANSWERS.length}题预检通过。点击“开始提交${ANSWERS.length}题”后按平台容量并行评测，首次批次包含此前已通过的题。`;
         if (uncertainEntry()) notice = '发现提交状态待确认的题目，请先在下方核查并绑定任务，脚本不会自动重发。';
         return true;
       }).catch(error => { notice = `预检暂停：${message(error)}`; return false; })
@@ -805,7 +874,7 @@
     function completionNotice() {
       const passed = state.entries.filter(e => e.status === 'passed').length;
       const unconfirmed = state.entries.filter(e => e.status === 'passed' && e.officialStatus !== 'official_passed').length;
-      const outcome = passed === ANSWERS.length ? '45题已全部通过，本批次已完成。' : `本批次已结束：通过 ${passed}/45，未通过 ${45 - passed}。`;
+      const outcome = passed === ANSWERS.length ? `${ANSWERS.length}题已全部通过，本批次已完成。` : `本批次已结束：通过 ${passed}/${ANSWERS.length}，未通过 ${ANSWERS.length - passed}。`;
       if (state.officialRefreshError) return `${outcome} 判题结果已保存，官方列表暂未刷新。`;
       return outcome + (unconfirmed ? ` 平台列表暂未反映其中 ${unconfirmed} 题，判题结果已记录，无需等待该列表。` : '通过题目的官方状态已核对。');
     }
@@ -926,7 +995,7 @@
       if (!state) fail('尚未读取到批次记录。');
       const payload = { ...clone(state), exportedAt: now() };
       const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' }));
-      const link = node('a'); link.href = url; link.download = `fpgaol-45-${state.accountId}-${new Date().toISOString().slice(0, 10)}.json`;
+      const link = node('a'); link.href = url; link.download = `fpgaol-${ANSWERS.length}-${state.accountId}-${new Date().toISOString().slice(0, 10)}.json`;
       document.body.appendChild(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
       return payload;
     }
@@ -938,6 +1007,6 @@
     };
     window.FPGAOLBatch.ready = preflight();
     render();
-    console.info('FPGAOL 45题面板已加载。预检不提交；请核对面板后点击开始。');
+    console.info(`FPGAOL ${ANSWERS.length}题面板已加载。预检不提交；请核对面板后点击开始。`);
   }
 })();

@@ -11,12 +11,30 @@ const vm = require('node:vm');
 
 const scriptPath = path.resolve(__dirname, '..', 'FPGAOL-Batch-Submit.user.js');
 const source = fs.readFileSync(scriptPath, 'utf8');
-const answers = JSON.parse(source.match(/const ANSWERS = (\[[\s\S]*?\]);\s*const ORIGIN/)[1]);
+const answers = JSON.parse(source.match(/const ANSWERS = (\[[\s\S]*?\r?\n\s*\]);/)[1]);
 const fingerprint = 'b5bcbfaecd964bd6355d43ded57d4952e734857cceb1cf840fd415306aea91c2';
+const answerFingerprint = 'e879ba26bfe73f657a03e4f23f33b19ddfa874cf12ebcab0eb4834f8ea601b82';
+const legacyAnswers = answers.slice(0, 45);
 const storageKey = 'fpgaol-batch-v1:42:' + fingerprint;
 const initialTime = Date.UTC(2026, 10, 6, 2, 0, 0);
 // Public shape from the reported p142/job10073 result; no private browser storage.
 const p142Cases = Array.from({ length: 6 }, (_, index) => ({ name: 'history_' + index, steps: index < 5 ? 512 : 138 }));
+// Independent official p148..p156 interface fixtures, not inferred from embedded answers.
+const unsigned = (name, width = 1) => ({ name, width, type: 'unsigned' });
+const fixedPrototype = (inputs, outputs, include_clock = true, module_name = 'top') => ({ module_name, include_clock, inputs, outputs });
+const additionalPrototypes = {
+  48: fixedPrototype([unsigned('reset')], [unsigned('q', 4)]),
+  49: fixedPrototype([unsigned('reset')], [unsigned('q', 4)]),
+  50: fixedPrototype([unsigned('reset'), unsigned('en')], [unsigned('q', 4)]),
+  51: fixedPrototype([unsigned('reset')], [unsigned('ss', 8)]),
+  52: fixedPrototype([unsigned('areset'), unsigned('load'), unsigned('ena'), unsigned('data', 4)], [unsigned('q', 4)]),
+  53: fixedPrototype([unsigned('enable'), unsigned('S'), unsigned('A'), unsigned('B'), unsigned('C')], [unsigned('Z')]),
+  54: fixedPrototype([unsigned('addr', 3)], [unsigned('q', 4)], false),
+  55: fixedPrototype([unsigned('wr_en'), unsigned('wr_addr', 3), unsigned('wr_data', 16), unsigned('rd_addr', 3)], [unsigned('rd_data', 16)], true, 'ram_one_port'),
+  56: fixedPrototype([unsigned('areset'), unsigned('in')], [unsigned('out')])
+};
+const additionalCaseSizes = { 48: [16, 320], 49: [16, 320], 50: [15, 232], 51: [10, 392], 52: [9, 4], 53: [15, 232], 54: [1, 128], 55: [3, 126], 56: [28, 176] };
+const additionalCases = Object.fromEntries(Object.entries(additionalCaseSizes).map(([q, [count, last]]) => [q, Array.from({ length: count }, (_, index) => ({ name: 'sequence_' + index, steps: index + 1 < count ? 512 : last }))]));
 
 class Element {
   constructor(tag, document) {
@@ -53,9 +71,13 @@ function memoryStorage() {
   const data = new Map();
   return { getItem: key => data.get(key) ?? null, setItem: (key, value) => data.set(key, String(value)), removeItem: key => data.delete(key), key: index => [...data.keys()][index] ?? null, get length() { return data.size; }, data };
 }
-function prototypeFor(code) {
-  const header = code.match(/\bmodule\s+top\s*\(([\s\S]*?)\)\s*;/)[1].replace(/\/\/[^\n]*/g, '');
-  const result = { module_name: 'top', include_clock: false, inputs: [], outputs: [] };
+function prototypeFor(code, moduleName = 'top') {
+  const clean = code.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+  const headerPattern = new RegExp('\\bmodule\\s+' + moduleName + '\\s*(?:#\\s*\\([^)]*\\)\\s*)?\\(([\\s\\S]*?)\\)\\s*;');
+  const matchHeader = clean.match(headerPattern);
+  assert.ok(matchHeader, 'ANSI header parsed for module ' + moduleName);
+  const header = matchHeader[1];
+  const result = { module_name: moduleName, include_clock: false, inputs: [], outputs: [] };
   for (const match of header.matchAll(/\b(input|output)\b([\s\S]*?)(?=\binput\b|\boutput\b|$)/g)) {
     const range = match[2].match(/\[(\d+)\s*:\s*(\d+)\]/);
     const width = range ? Math.abs(Number(range[1]) - Number(range[2])) + 1 : 1;
@@ -66,30 +88,41 @@ function prototypeFor(code) {
   }
   return result;
 }
-const manifestFor = q => q === 42 ? structuredClone(p142Cases) : [{ name: 'official-' + q, steps: 2 }];
+const manifestFor = q => q === 42 ? structuredClone(p142Cases) : additionalCases[q] ? structuredClone(additionalCases[q]) : [{ name: 'official-' + q, steps: 2 }];
 function completeResult(q, expected = manifestFor(q)) {
   return { format_version: 2, verdict: 'PASS', cases: expected.map(item => ({ name: item.name, passed: true, step_count: item.steps, failed_steps: [] })), frames: [{}], error: '' };
 }
 function legacyState(kind) {
-  const entries = answers.map(answer => ({ q: answer.q, id: answer.id, name: answer.name, status: kind === 'done' || answer.q < 42 ? 'passed' : 'pending', jobId: kind === 'done' || answer.q < 42 ? String(10000 + answer.q) : null }));
-  if (kind === 'active42') Object.assign(entries.find(entry => entry.q === 42), { status: 'active', jobId: '10073', expectedCases: manifestFor(42) });
-  return { schema: 1, version: '1.2.1', answerVersion: fingerprint, accountId: 42, accountName: 'mock-user', createdAt: new Date(initialTime).toISOString(), updatedAt: new Date(initialTime).toISOString(), phase: 'paused', notice: 'old paused notice', entries };
+  const current = kind === 'done' || kind === 'currentPaused';
+  const complete = kind === 'done' || kind === 'oldDone' || kind === 'oldUncertain';
+  const entries = (current ? answers : legacyAnswers).map(answer => ({ q: answer.q, id: answer.id, name: answer.name, status: complete || answer.q < 42 ? 'passed' : 'pending', jobId: complete || answer.q < 42 ? String(10000 + answer.q) : null, expectedCases: manifestFor(answer.q) }));
+  if (kind === 'active42') Object.assign(entries.find(entry => entry.q === 42), { status: 'active', jobId: '10073', expectedCases: manifestFor(42), submittedAt: new Date(initialTime - 1000).toISOString() });
+  if (kind === 'oldUncertain') Object.assign(entries.find(entry => entry.q === 47), { status: 'uncertain', jobId: null, error: 'mock response missing', submittedAt: new Date(initialTime - 1000).toISOString() });
+  if (kind === 'currentPaused') {
+    for (const entry of entries) if (entry.q <= 50) { entry.status = 'passed'; entry.jobId = String(10000 + entry.q); }
+    Object.assign(entries.find(entry => entry.q === 51), { status: 'active', jobId: '10151' });
+  }
+  return { schema: 1, version: current ? '1.4.0' : '1.3.0', answerVersion: current ? answerFingerprint : fingerprint, accountId: 42, accountName: 'mock-user', createdAt: new Date(initialTime).toISOString(), updatedAt: new Date(initialTime).toISOString(), phase: complete ? 'done' : 'paused', notice: 'old paused notice', entries };
 }
 function createEnvironment(options = {}) {
   const document = new Document(), localStorage = memoryStorage();
   const caseManifest = q => options.manifestFor ? options.manifestFor(q) : manifestFor(q);
-  if (options.legacy) {
-    const legacy = legacyState(options.legacy);
-    if (options.legacy === 'active42') legacy.entries.find(entry => entry.q === 42).expectedCases = caseManifest(42);
-    localStorage.setItem(storageKey, JSON.stringify(legacy));
+  const initialJournal = options.savedState ? structuredClone(options.savedState) : options.legacy ? legacyState(options.legacy) : null;
+  if (initialJournal) {
+    if (options.legacy === 'active42') initialJournal.entries.find(entry => entry.q === 42).expectedCases = caseManifest(42);
+    localStorage.setItem(storageKey, JSON.stringify(initialJournal));
   }
   const clock = { now: initialTime, timers: new Map(), nextId: 1 };
   const calls = [], logs = [], jobs = new Map(), active = new Set(), postCounts = new Map(), events = [];
   const challenges = new Map(answers.map(answer => [answer.id, {
-    id: answer.id, name: answer.name, prototype: prototypeFor(answer.source),
+    id: answer.id, name: answer.name, prototype: additionalPrototypes[answer.q] ? structuredClone(additionalPrototypes[answer.q]) : prototypeFor(answer.source, answer.moduleName || 'top'),
     waveform_cases: caseManifest(answer.q).map(item => ({ name: item.name, steps: Array.from({ length: item.steps }, () => ({ inputs: {}, outputs: {}, wait_cycles: 1 })) }))
   }]));
-  if (options.legacy === 'active42') { jobs.set('10073', { job_id: '10073', q: 42, challenge_id: 'problem50-p142', polls: 0, resultReads: 0, createdAt: initialTime }); active.add('10073'); }
+  for (const entry of initialJournal?.entries || []) {
+    if (entry.status !== 'active' || !entry.jobId) continue;
+    jobs.set(String(entry.jobId), { job_id: String(entry.jobId), q: entry.q, challenge_id: entry.id, polls: 0, resultReads: 0, createdAt: initialTime });
+    active.add(String(entry.jobId));
+  }
   let environment;
   let officialReads = 0;
   function poolSnapshot() {
@@ -174,7 +207,7 @@ function createEnvironment(options = {}) {
   const held = new Set();
   const context = {
     document, localStorage, location: new URL('https://fpgaol.420labs.org/problems'), API: api,
-    navigator: { locks: { async request(name, lockOptions, callback) { if (held.has(name)) return callback(null); held.add(name); try { return await callback({ name }); } finally { held.delete(name); } } } },
+    navigator: { locks: { async request(name, lockOptions, callback) { if (held.has(name)) return callback(null); held.add(name); try { options.onAcquireLock?.(environment); return await callback({ name }); } finally { held.delete(name); } } } },
     console: Object.fromEntries(['log', 'info', 'warn', 'error', 'table'].map(name => [name, (...args) => logs.push({ name, args })])),
     Date: MockDate, URL: MockURL, URLSearchParams, TextEncoder, TextDecoder, Blob, AbortController, structuredClone,
     setTimeout: (fn, ms = 0) => { const id = clock.nextId++; clock.timers.set(id, { due: clock.now + ms, fn }); return id; },
@@ -194,7 +227,9 @@ function createEnvironment(options = {}) {
   };
   context.window = context; context.self = context; context.top = context;
   vm.createContext(context);
-  environment = { context, document, localStorage, clock, calls, logs, jobs, postCounts, api, events, options, maxActive: active.size };
+  environment = { context, document, localStorage, clock, calls, logs, jobs, postCounts, api, events, options, maxActive: active.size, journalWrites: [] };
+  const store = localStorage.setItem;
+  localStorage.setItem = (key, value) => { if (key === storageKey) environment.journalWrites.push({ key, value, ownsLock: held.size > 0 }); return store(key, value); };
   environment.evaluate = () => vm.runInContext(source, context, { filename: scriptPath });
   environment.batch = () => context.FPGAOLBatch;
   environment.flush = async () => { for (let i = 0; i < 60; i++) await Promise.resolve(); await new Promise(setImmediate); };
@@ -243,13 +278,16 @@ function assertFreshRequests(env) {
 }
 
 // The fixed fingerprint also verifies that all embedded answers remain unchanged.
-test('45-question manifest retains legacy answer fingerprint', () => {
-  assert.equal(answers.length, 45);
-  assert.deepEqual(answers.map(answer => answer.q), Array.from({ length: 45 }, (_, i) => i + 3));
-  assert.equal(crypto.createHash('sha256').update(JSON.stringify(answers, null, 2)).digest('hex'), fingerprint);
+test('54-question manifest preserves the first 45 answers and legacy storage fingerprint', () => {
+  assert.equal(answers.length, 54);
+  assert.deepEqual(answers.map(answer => answer.q), Array.from({ length: 54 }, (_, i) => i + 3));
+  assert.equal(crypto.createHash('sha256').update(JSON.stringify(legacyAnswers, null, 2)).digest('hex'), fingerprint);
+  assert.equal(crypto.createHash('sha256').update(JSON.stringify(answers, null, 2)).digest('hex'), answerFingerprint);
+  assert.equal(source.match(/const STORAGE_VERSION = '([a-f0-9]+)'/)[1], fingerprint);
+  assert.equal(source.match(/const ANSWER_VERSION = '([a-f0-9]+)'/)[1], answerFingerprint);
 });
 
-test('normal 45-question queue is serial, guarded, fresh and requires manual start', async () => {
+test('normal 54-question queue is serial, guarded, fresh and requires manual start', async () => {
   const env = createEnvironment(); assert.equal(await env.initialize(), true);
   assert.equal(posts(env).length, 0); assert.equal(env.localStorage.length, 0);
   const controller = env.batch(), panelCount = env.document.body.children.length;
@@ -349,7 +387,7 @@ test('fully completed old journal immediately shows completion despite unavailab
   assert.equal(posts(env).length, 0);
   assert.equal(env.calls.filter(call => call.path === '/api/workflow-capacity').length, 0);
   assert.equal(env.calls.filter(call => call.path === '/api/challenges' || call.path.startsWith('/api/challenges/')).length, 0);
-  assert.equal(env.button('开始提交45题').disabled, true);
+  assert.equal(env.button('开始提交54题').disabled, true);
   assert.equal(env.button('继续未完成项').disabled, true);
   assert.equal(env.button('暂停后续提交').disabled, true);
 });
@@ -368,8 +406,8 @@ test('completed batch renders completion before a hanging official-status refres
   assert.equal(typeof env.resolveOfficial, 'function');
   assert.equal(env.clock.now, initialTime, 'completion renders without waiting for timeout');
   assert.equal(snapshot(env).phase, 'done');
-  assert.match(currentNotice(env), /45题已全部通过.*本批次已完成/);
-  assert.equal(env.button('开始提交45题').disabled, true);
+  assert.match(currentNotice(env), /54题已全部通过.*本批次已完成/);
+  assert.equal(env.button('开始提交54题').disabled, true);
   assert.equal(env.button('继续未完成项').disabled, true);
   assert.equal(posts(env).length, 0);
   assert.equal(env.localStorage.getItem(storageKey), savedProgress);
@@ -388,16 +426,16 @@ test('finishing all jobs persists and renders done before the final official ref
   for (let i = 0; i < 20 && !env.resolveOfficial; i++) await env.flush();
   assert.equal(typeof env.resolveOfficial, 'function');
   assert.equal(settled, false, 'queue is awaiting only the optional official-status refresh');
-  assert.equal(posts(env).length, 45);
+  assert.equal(posts(env).length, 54);
   assert.equal(snapshot(env).phase, 'done');
   assert.ok(snapshot(env).entries.every(entry => entry.status === 'passed'));
-  assert.match(currentNotice(env), /45题已全部通过.*本批次已完成/);
+  assert.match(currentNotice(env), /54题已全部通过.*本批次已完成/);
   const saved = JSON.parse(env.localStorage.getItem(storageKey));
   assert.equal(saved.phase, 'done'); assert.ok(saved.entries.every(entry => entry.status === 'passed'));
   env.resolveOfficial();
   await env.settle(run);
   assert.equal(snapshot(env).phase, 'done');
-  assert.equal(posts(env).length, 45);
+  assert.equal(posts(env).length, 54);
 });
 
 test('failed official-status refresh never pauses a completed successful queue', async () => {
@@ -405,7 +443,7 @@ test('failed official-status refresh never pauses a completed successful queue',
   await env.initialize(); await env.settle(env.batch().start());
   const result = snapshot(env);
   assert.equal(result.phase, 'done'); assert.ok(result.entries.every(entry => entry.status === 'passed'));
-  assert.equal(posts(env).length, 45);
+  assert.equal(posts(env).length, 54);
   assert.equal(env.calls.filter(call => call.path === '/api/profile/challenge-status').length, 2);
 });
 
@@ -419,7 +457,7 @@ test('pause drains the active job and continue skips it without a duplicate POST
   assert.equal(snapshot(env).entries[0].status, 'passed');
   assert.equal(env.jobs.get('3001').polls, 2);
   await env.settle(env.batch().start());
-  assert.equal(posts(env).length, 45); assert.equal(env.postCounts.get(3), 1); assert.equal(snapshot(env).phase, 'done');
+  assert.equal(posts(env).length, 54); assert.equal(env.postCounts.get(3), 1); assert.equal(snapshot(env).phase, 'done');
 });
 
 
@@ -441,7 +479,7 @@ test('fully occupied platform capacity waits automatically instead of pausing or
   assert.equal(await env.initialize(), true);
   await env.settle(env.batch().start());
   assert.ok(env.events.find(event => event.type === 'accepted').at - initialTime >= 4000);
-  assert.equal(env.maxActive, 3); assert.equal(posts(env).length, 45); assert.equal(snapshot(env).phase, 'done');
+  assert.equal(env.maxActive, 3); assert.equal(posts(env).length, 54); assert.equal(snapshot(env).phase, 'done');
 });
 
 test('a shrinking worker pool admits no replacement beyond its new limit', async () => {
@@ -450,7 +488,7 @@ test('a shrinking worker pool admits no replacement beyond its new limit', async
   assert.equal(env.maxActive, 3);
   const afterShrink = env.events.filter(event => event.type === 'accepted' && event.at - initialTime >= 2000);
   assert.ok(afterShrink.length > 0); assert.ok(afterShrink.every(event => event.total === 1 && event.active <= 1));
-  assert.equal(posts(env).length, 45); assert.equal(snapshot(env).phase, 'done');
+  assert.equal(posts(env).length, 54); assert.equal(snapshot(env).phase, 'done');
 });
 
 test('other users occupying a worker reduce the available submission window', async () => {
@@ -458,7 +496,7 @@ test('other users occupying a worker reduce the available submission window', as
   await env.initialize(); await env.settle(env.batch().start());
   assert.equal(env.maxActive, 2);
   assert.ok(env.events.filter(event => event.type === 'accepted').every(event => event.active + 1 <= 3));
-  assert.equal(posts(env).length, 45); assert.equal(snapshot(env).phase, 'done');
+  assert.equal(posts(env).length, 54); assert.equal(snapshot(env).phase, 'done');
 });
 
 for (const unavailable of [{ total: 0 }, { total: 3, backendAvailable: false }]) {
@@ -480,7 +518,7 @@ test('pause stops new submissions while all three accepted jobs finish', async (
   assert.ok(env.clock.now - initialTime >= 4000);
   env.options.onPost = null; env.options.completeAfterMs = 0;
   await env.settle(env.batch().start());
-  assert.equal(posts(env).length, 45); assert.equal(env.postCounts.get(3), 1); assert.equal(snapshot(env).phase, 'done');
+  assert.equal(posts(env).length, 54); assert.equal(env.postCounts.get(3), 1); assert.equal(snapshot(env).phase, 'done');
 });
 
 test('one rejected POST stops new submissions but drains previously accepted jobs', async () => {
@@ -518,7 +556,7 @@ test('late POST ID is saved under the queue lock and drained without resuming ne
   assert.ok(paused.entries.slice(3).every(entry => entry.status === 'pending'));
   env.options.deferredPostAt = null; env.options.completeAfterMs = 0;
   await env.settle(env.batch().start());
-  assert.equal(posts(env).length, 45); assert.equal(env.postCounts.get(5), 1); assert.equal(snapshot(env).phase, 'done');
+  assert.equal(posts(env).length, 54); assert.equal(env.postCounts.get(5), 1); assert.equal(snapshot(env).phase, 'done');
 });
 
 test('a failing job query stops new submissions while other healthy workers finish', async () => {
@@ -531,3 +569,129 @@ test('a failing job query stops new submissions while other healthy workers fini
   assert.ok(paused.entries.slice(3).every(entry => entry.status === 'pending'));
   assert.ok(env.clock.now - initialTime >= 4000);
 });
+
+
+test('new Q48-Q56 sources match independent official interfaces, including parameterized top and RAM name', () => {
+  const signature = prototype => ({
+    module_name: prototype.module_name, include_clock: prototype.include_clock,
+    inputs: prototype.inputs.map(port => [port.name, port.width]), outputs: prototype.outputs.map(port => [port.name, port.width])
+  });
+  for (const answer of answers.filter(item => item.q >= 48)) {
+    const official = additionalPrototypes[answer.q];
+    assert.deepEqual(signature(prototypeFor(answer.source, answer.moduleName || 'top')), signature(official), 'Q' + answer.q + ' official ports');
+  }
+  assert.match(answers.find(answer => answer.q === 50).source, /module\s+top\s*#\s*\(/);
+  assert.equal(answers.find(answer => answer.q === 55).moduleName, 'ram_one_port');
+  assert.equal(additionalPrototypes[54].include_clock, false);
+});
+
+function preservedHistory(entries) {
+  return entries.map(entry => ({ q: entry.q, id: entry.id, status: entry.status, jobId: entry.jobId, expectedCases: entry.expectedCases, verdict: entry.verdict, error: entry.error, submittedAt: entry.submittedAt, finishedAt: entry.finishedAt, caseSummary: entry.caseSummary }));
+}
+
+test('completed legacy 45 upgrades in memory only, then submits exactly the nine additions under its old storage key', async () => {
+  const old = legacyState('oldDone');
+  old.entries[0].verdict = 'PASS'; old.entries[0].finishedAt = new Date(initialTime - 1000).toISOString();
+  old.entries[0].caseSummary = [{ name: 'official-3', passed: true, stepCount: 2, failedSteps: [] }];
+  const env = createEnvironment({ savedState: old });
+  const savedBytes = env.localStorage.getItem(storageKey);
+  assert.equal(await env.initialize(), true);
+  const preview = snapshot(env);
+  assert.equal(preview.entries.length, 54); assert.notEqual(preview.phase, 'done');
+  assert.deepEqual(preservedHistory(preview.entries.slice(0, 45)), preservedHistory(old.entries));
+  assert.ok(preview.entries.slice(45).every(entry => entry.status === 'pending' && entry.jobId === null));
+  assert.equal(env.localStorage.getItem(storageKey), savedBytes); assert.equal(env.journalWrites.length, 0);
+  assert.equal(posts(env).length, 0); assert.equal(env.button('继续未完成项').disabled, false);
+  await env.settle(env.batch().start());
+  assert.deepEqual(posts(env).map(call => call.body.challenge_id), answers.slice(45).map(answer => answer.id));
+  assert.deepEqual(preservedHistory(snapshot(env).entries.slice(0, 45)), preservedHistory(old.entries));
+  const upgraded = JSON.parse(env.localStorage.getItem(storageKey));
+  assert.equal(upgraded.answerVersion, answerFingerprint); assert.equal(upgraded.entries.length, 54);
+  assert.equal(upgraded.phase, 'done'); assert.ok(upgraded.entries.every(entry => entry.status === 'passed'));
+  assert.equal(env.localStorage.length, 1); assert.ok(env.journalWrites.length > 0);
+  assert.ok(env.journalWrites.every(write => write.ownsLock), 'migration writes are protected by the account WebLock');
+  assert.equal(JSON.parse(env.journalWrites[0].value).answerVersion, answerFingerprint);
+});
+
+test('legacy active task keeps its job ID, manifest and submission history while adding nine pending entries', async () => {
+  const old = legacyState('active42');
+  const env = createEnvironment({ savedState: old });
+  const savedBytes = env.localStorage.getItem(storageKey);
+  assert.equal(await env.initialize(), true);
+  const migrated = snapshot(env);
+  assert.equal(migrated.entries.length, 54);
+  assert.deepEqual(preservedHistory(migrated.entries.slice(0, 45)), preservedHistory(old.entries));
+  assert.equal(migrated.entries.find(entry => entry.q === 42).jobId, '10073');
+  assert.ok(migrated.entries.slice(45).every(entry => entry.status === 'pending'));
+  assert.equal(env.localStorage.getItem(storageKey), savedBytes); assert.equal(env.journalWrites.length, 0); assert.equal(posts(env).length, 0);
+});
+
+test('legacy uncertain submission survives migration and blocks every new POST', async () => {
+  const old = legacyState('oldUncertain');
+  const env = createEnvironment({ savedState: old });
+  const savedBytes = env.localStorage.getItem(storageKey);
+  assert.equal(await env.initialize(), true);
+  assert.deepEqual(preservedHistory(snapshot(env).entries.slice(0, 45)), preservedHistory(old.entries));
+  assert.equal(env.localStorage.getItem(storageKey), savedBytes);
+  await env.settle(env.batch().start());
+  const result = snapshot(env), uncertain = result.entries.find(entry => entry.q === 47);
+  assert.equal(posts(env).length, 0); assert.equal(result.phase, 'paused');
+  assert.equal(uncertain.status, 'uncertain'); assert.equal(uncertain.jobId, null);
+  assert.equal(uncertain.error, old.entries[44].error); assert.deepEqual(uncertain.expectedCases, old.entries[44].expectedCases);
+  assert.ok(result.entries.slice(45).every(entry => entry.status === 'pending'));
+  const stored = JSON.parse(env.localStorage.getItem(storageKey));
+  assert.equal(stored.answerVersion, answerFingerprint); assert.equal(stored.entries.length, 54);
+});
+
+test('start rereads the latest legacy journal inside the account lock before migrating and submitting', async () => {
+  const latest = legacyState('oldUncertain'); latest.entries[44].error = 'changed by preceding account-lock owner';
+  let acquisitions = 0;
+  const env = createEnvironment({ legacy: 'oldDone', onAcquireLock(current) {
+    acquisitions++;
+    assert.equal(snapshot(current).entries.find(entry => entry.q === 47).status, 'passed', 'preflight held the earlier snapshot');
+    current.localStorage.setItem(storageKey, JSON.stringify(latest));
+  } });
+  assert.equal(await env.initialize(), true); assert.equal(acquisitions, 0);
+  await env.settle(env.batch().start());
+  assert.equal(acquisitions, 1); assert.equal(posts(env).length, 0);
+  const result = snapshot(env);
+  assert.equal(result.entries.length, 54); assert.equal(result.entries.find(entry => entry.q === 47).status, 'uncertain');
+  assert.equal(result.entries.find(entry => entry.q === 47).error, latest.entries[44].error);
+  const stored = JSON.parse(env.localStorage.getItem(storageKey));
+  assert.equal(stored.answerVersion, answerFingerprint); assert.equal(stored.entries.length, 54);
+  assert.ok(env.journalWrites.every(write => write.ownsLock));
+});
+
+test('current 54-entry journal resumes its known task and submits only its still-pending tail', async () => {
+  const old = legacyState('currentPaused');
+  const env = createEnvironment({ savedState: old });
+  const savedBytes = env.localStorage.getItem(storageKey);
+  assert.equal(await env.initialize(), true);
+  assert.equal(snapshot(env).entries.length, 54); assert.equal(snapshot(env).answerVersion, answerFingerprint);
+  assert.equal(env.localStorage.getItem(storageKey), savedBytes);
+  await env.settle(env.batch().start());
+  assert.deepEqual(posts(env).map(call => call.body.challenge_id), answers.filter(answer => answer.q > 51).map(answer => answer.id));
+  const firstPost = env.calls.findIndex(call => call.method === 'POST');
+  const oldJobRead = env.calls.findIndex(call => call.path === '/api/jobs/10151');
+  assert.ok(oldJobRead >= 0 && oldJobRead < firstPost);
+  assert.equal(snapshot(env).phase, 'done'); assert.ok(snapshot(env).entries.every(entry => entry.status === 'passed'));
+});
+
+const invalidJournals = {
+  'unknown fingerprint': () => { const state = legacyState('done'); state.answerVersion = '0'.repeat(64); return state; },
+  'legacy entries out of order': () => { const state = legacyState('oldDone'); [state.entries[0], state.entries[1]] = [state.entries[1], state.entries[0]]; return state; },
+  'legacy wrong question ID': () => { const state = legacyState('oldDone'); state.entries[0].id = 'problem50-p999'; return state; },
+  'legacy fingerprint disguised as 54 entries': () => { const state = legacyState('done'); state.answerVersion = fingerprint; return state; },
+  'current fingerprint with only 45 entries': () => { const state = legacyState('oldDone'); state.answerVersion = answerFingerprint; return state; },
+  'current entries out of order': () => { const state = legacyState('done'); [state.entries[52], state.entries[53]] = [state.entries[53], state.entries[52]]; return state; }
+};
+for (const [name, fixture] of Object.entries(invalidJournals)) {
+  test('incompatible saved progress is rejected without overwrite: ' + name, async () => {
+    const env = createEnvironment({ savedState: fixture() });
+    const original = env.localStorage.getItem(storageKey);
+    assert.equal(await env.initialize(), false);
+    assert.equal(posts(env).length, 0); assert.equal(env.localStorage.getItem(storageKey), original); assert.equal(env.journalWrites.length, 0);
+    await env.settle(env.batch().start());
+    assert.equal(posts(env).length, 0); assert.equal(env.localStorage.getItem(storageKey), original); assert.equal(env.journalWrites.length, 0);
+  });
+}
